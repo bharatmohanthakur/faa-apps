@@ -25,8 +25,8 @@ is needed to download.
 
     git clone https://github.com/bharatmohanthakur/faa-apps.git
     cd faa-apps
-    cp .env.example .env && chmod 600 .env
-    # fill in .env: the access code, five secrets, the model key, the embeddings address and key
+    ./setup.sh                        # makes .env, with the sign-in code and the five secrets filled in
+    # add to .env what comes from outside: the model key, the embeddings address and key
     docker compose up -d
     docker compose ps                 # all seven "healthy" after about a minute
 
@@ -38,12 +38,21 @@ their volumes. Later starts find them there.
 
 The page is then on `http://<this server>:8098`. It asks once per browser for `WEB_ACCESS_CODE`.
 
-## What you must supply in `.env`
+## What goes in `.env`
 
-- **Sign-in:** `WEB_ACCESS_CODE`.
+**Made for you by `./setup.sh`.** Nobody hands these out: they are random strings made on your own machine.
+
+- **Sign-in:** `WEB_ACCESS_CODE`, the code your users type once per browser. The script prints it. Change it to one
+  you prefer at any time (then `docker compose up -d`).
 - **Five secrets between the services:** `ADVISOR_TOKEN`, `GATEWAY_TOKEN`, `PG_ADMIN_PASSWORD`, `LEGIS_DB_PASSWORD`,
-  `ONTOLOGY_DB_PASSWORD`. Letters and digits only (`openssl rand -hex 32`). The three database passwords are used
-  when the database volume is first created; changing them later in `.env` alone does not change them in the database.
+  `ONTOLOGY_DB_PASSWORD`. The services use them to recognise each other; no person ever types them. The three
+  database passwords are used when the database volume is first created; changing them later in `.env` alone does
+  not change them in the database.
+- By hand instead of the script: `cp .env.example .env && chmod 600 .env`, then a random string of letters and
+  digits for each of the six (`openssl rand -hex 32` prints one).
+
+**What you bring from outside.**
+
 - **The model:** `OPENROUTER_API_KEY` for the default (GLM 5.3 on OpenRouter), or `MODEL_BASE_URL`, `MODEL_NAME` and
   `MODEL_API_KEY` for any other OpenAI-style endpoint.
 - **Embeddings:** `EMBED_BASE_URL` and `EMBED_API_KEY` of an OpenAI-style endpoint that serves
