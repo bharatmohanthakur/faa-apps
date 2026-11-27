@@ -1,0 +1,13 @@
+# HTTPS in front of the FAA pages. Answers are streamed as they are written, so nothing is buffered; an audit run may
+# stream for 15 minutes; uploads go up to 25 MB.
+{$SITE_HOST} {
+	request_body {
+		max_size 26MB
+	}
+	reverse_proxy frontend:8098 {
+		flush_interval -1
+		transport http {
+			read_timeout 960s
+		}
+	}
+}

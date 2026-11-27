@@ -1,0 +1,222 @@
+# The FAA apps: FAA Legal Adviser and the audit observations workspace.
+#
+#   front end   frontend   the pages and a relay to the backend (the only service a browser reaches)
+#   backend     team       the legal team API
+#               audit      the audit observations service; runs agent-written code in a box (see README.md, "The audit box")
+#               analyst    the records analyst (NVIDIA Auto-Ontology): counts and lists from the register
+#               gateway    gives the analyst its model and the article search its embeddings
+#   database    database   PostgreSQL: the legislation register, and the analyst's own database
+#               vectors    Qdrant: the article collections
+#
+# Settings come from .env next to this file (copy .env.example). This file publishes no port: .env names a second
+# file that does, docker-compose.http.yml (plain HTTP) or docker-compose.https.yml (HTTPS with a certificate).
+name: faa
+
+x-image: &backend ${FAA_REPO:-developmentcsp/faa-apps}:backend-${FAA_VERSION:-1.2.0}
+
+x-service: &service
+  restart: unless-stopped
+  read_only: true
+  tmpfs: ["/tmp:size=256m,mode=1777"]
+  cap_drop: [ALL]
+  logging: {driver: json-file, options: {max-size: "20m", max-file: "5"}}
+
+# What the legal code needs to reach the model, the register, the article collections and the embeddings.
+# The audit service runs the same code for its criteria, so it takes the same settings; the gateway reads the model
+# and the embedding model an administrator saved through the same code.
+x-legal: &legal
+  ADVISOR_TOKEN: ${ADVISOR_TOKEN:?set ADVISOR_TOKEN in .env}
+  GATEWAY_HOST: gateway
+  GATEWAY_PORT: "3009"
+  GATEWAY_TOKEN: ${GATEWAY_TOKEN:?set GATEWAY_TOKEN in .env}
+  QDRANT_URL: http://vectors:6333
+  PG_HOST: database
+  PG_PORT: "5432"
+  LEGIS_DB_NAME: legislation
+  LEGIS_DB_USER: legis_app
+  LEGIS_DB_PASSWORD: ${LEGIS_DB_PASSWORD:?set LEGIS_DB_PASSWORD in .env}
+  ONTOLOGY_API: http://analyst:3001/api/chat/completions
+  # the default model, until an administrator saves another one from the page
+  OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+  OPENROUTER_PROVIDER: ${OPENROUTER_PROVIDER:-}
+  MODEL_BASE_URL: ${MODEL_BASE_URL:-}
+  MODEL_NAME: ${MODEL_NAME:-}
+  MODEL_API_KEY: ${MODEL_API_KEY:-}
+  MODEL_TOKEN_FIELD: ${MODEL_TOKEN_FIELD:-}
+  MODEL_EFFORT: ${MODEL_EFFORT:-}
+  MODEL_TYPED: ${MODEL_TYPED:-}
+  MODEL_PRIVATE_HOSTS: ${MODEL_PRIVATE_HOSTS:-}
+  MODEL_SETTINGS_FILE: /data/model/model.json     # the embedding setting and its run are kept beside it
+  EMBED_MODEL: ${EMBED_MODEL:-text-embedding-3-large}   # only to name the default on the administrator's page
+  REEMBED_AT_ONCE: ${REEMBED_AT_ONCE:-8}                # requests in flight while every article is embedded again
+
+services:
+  database:
+    image: ${FAA_REPO:-developmentcsp/faa-apps}:database-${FAA_VERSION:-1.2.0}
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${PG_ADMIN_PASSWORD:?set PG_ADMIN_PASSWORD in .env}
+      LEGIS_DB_NAME: legislation
+      LEGIS_DB_USER: legis_app
+      LEGIS_DB_PASSWORD: ${LEGIS_DB_PASSWORD:?set LEGIS_DB_PASSWORD in .env}
+      ONTOLOGY_DB_NAME: auto_ontology
+      ONTOLOGY_DB_USER: ontology_app
+      ONTOLOGY_DB_PASSWORD: ${ONTOLOGY_DB_PASSWORD:?set ONTOLOGY_DB_PASSWORD in .env}
+    volumes: ["database:/var/lib/postgresql/data"]
+    networks: [data]
+    healthcheck:      # healthy only when both roles can read what is theirs (so: after the first-start restore)
+      test: ["CMD-SHELL", "PGPASSWORD=\"$$LEGIS_DB_PASSWORD\" psql -h 127.0.0.1 -U legis_app -d legislation -Atqc 'select 1 from public.legislations limit 1' | grep -q 1 && PGPASSWORD=\"$$ONTOLOGY_DB_PASSWORD\" psql -h 127.0.0.1 -U ontology_app -d auto_ontology -Atqc 'select 1 from vdb.semantic_layer limit 1' | grep -q 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 120s
+    logging: {driver: json-file, options: {max-size: "20m", max-file: "5"}}
+
+  vectors:
+    image: ${FAA_REPO:-developmentcsp/faa-apps}:vectors-${FAA_VERSION:-1.2.0}
+    restart: unless-stopped
+    volumes: ["vectors:/qdrant/storage"]
+    networks: [data]
+    healthcheck:      # the port opens only once the first-start restore is over
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/6333"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 180s
+    logging: {driver: json-file, options: {max-size: "20m", max-file: "5"}}
+
+  gateway:
+    <<: *service
+    image: *backend
+    command: [gateway]
+    environment:
+      <<: *legal
+      GATEWAY_HOST: 0.0.0.0
+      # may be left empty when the embedding model is set from the administrator's page instead (README.md)
+      EMBED_BASE_URL: ${EMBED_BASE_URL:-}
+      EMBED_API_KEY: ${EMBED_API_KEY:-}
+      # only if the records analyst is to have a model of its own, as on the server this came from (Azure); left empty,
+      # it uses the one model the apps use
+      SOL_BASE_URL: ${SOL_BASE_URL:-}
+      SOL_API_KEY: ${SOL_API_KEY:-}
+      SOL_MODEL: ${SOL_MODEL:-}
+    volumes: ["model:/data/model:ro"]
+    networks: [apps]
+    healthcheck: &probe
+      test: ["CMD", "/opt/legal-venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3009/health', timeout=4)"]
+      interval: 15s
+      timeout: 6s
+      retries: 4
+      start_period: 20s
+
+  # NVIDIA Auto-Ontology, built from its own Dockerfile and not changed. It answers questions about figures in the
+  # register by writing SQL; the legal team asks it over the internal network, and nothing else reaches it.
+  analyst:
+    image: ${FAA_REPO:-developmentcsp/faa-apps}:analyst-${FAA_VERSION:-1.2.0}
+    restart: unless-stopped
+    read_only: true
+    tmpfs: ["/tmp:size=256m,mode=1777"]
+    cap_drop: [ALL]
+    environment:
+      POSTGRES_HOST: database
+      POSTGRES_PORT: "5432"
+      POSTGRES_DATABASE: auto_ontology
+      POSTGRES_USER: ontology_app
+      POSTGRES_PASSWORD: ${ONTOLOGY_DB_PASSWORD:?set ONTOLOGY_DB_PASSWORD in .env}
+      CONNECTION_STRINGS: postgresql://legis_app:${LEGIS_DB_PASSWORD:?set LEGIS_DB_PASSWORD in .env}@database:5432/legislation
+      # its model, embeddings and ranking all come from the gateway, which follows what an administrator saved
+      DEFAULT_MODELS_ENDPOINT: http://gateway:3009/v1
+      DEFAULT_MODELS_API_KEY: ${GATEWAY_TOKEN:?set GATEWAY_TOKEN in .env}
+      DEFAULT_MODELS_MODEL: azure/gpt-5.6-sol          # a name it accepts; the gateway decides which model answers
+      EMBED_ENDPOINT: http://gateway:3009/v1
+      EMBED_MODEL: azure/text-embedding-3-large
+      RERANK_ENDPOINT: http://gateway:3009/v1/rerank
+      RERANK_MODEL: embedding-cosine
+      LLM_INVOKE_TIMEOUT_S: "180"
+      LLM_MAX_INFLIGHT: "6"
+    networks: [apps, data]
+    depends_on:
+      database: {condition: service_healthy}
+      gateway: {condition: service_started}
+    logging: {driver: json-file, options: {max-size: "20m", max-file: "5"}}
+
+  team:
+    <<: *service
+    image: *backend
+    command: [team]
+    environment:
+      <<: *legal
+      TEAM_HOST: 0.0.0.0
+      TEAM_PORT: "8097"
+      # the analyst's own database, for one thing: its vectors are made again when the embedding model is changed
+      ONTOLOGY_DB_NAME: auto_ontology
+      ONTOLOGY_DB_USER: ontology_app
+      ONTOLOGY_DB_PASSWORD: ${ONTOLOGY_DB_PASSWORD:?set ONTOLOGY_DB_PASSWORD in .env}
+    volumes: ["model:/data/model", "legal-logs:/app/legal/logs"]
+    networks: [apps, data]
+    depends_on:
+      database: {condition: service_healthy}
+      vectors: {condition: service_healthy}
+      gateway: {condition: service_started}
+    healthcheck:
+      <<: *probe
+      test: ["CMD", "/opt/legal-venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8097/health', timeout=4)"]
+
+  audit:
+    <<: *service
+    image: *backend
+    command: [audit]
+    environment:
+      <<: *legal
+      AUDIT_HOST: 0.0.0.0
+      AUDIT_PORT: "8100"
+      AUDIT_PRIVATE_NETWORK: "1"          # its port is not published; only the front end reaches it
+      SANDBOX_LIMITS: container           # the caps below are what bounds agent-written code
+    # The box that runs agent-written code is built with Linux namespaces, which Docker's defaults do not let a
+    # container create. seccomp-audit.json is Docker's default filter plus the six calls the box is built with; the
+    # AppArmor profile and the masking of /proc are off for this service because both stop the box's own mounts.
+    # The service still runs as an ordinary user without any capability. README.md, "The audit box".
+    security_opt: ["seccomp=./seccomp-audit.json", "apparmor=unconfined", "systempaths=unconfined"]
+    mem_limit: ${AUDIT_MEMORY:-4g}
+    memswap_limit: ${AUDIT_MEMORY:-4g}
+    pids_limit: ${AUDIT_PIDS:-512}
+    volumes: ["model:/data/model", "audit-data:/app/audit/data", "audit-logs:/app/audit/logs"]
+    networks: [apps, data]
+    depends_on:
+      database: {condition: service_healthy}
+      vectors: {condition: service_healthy}
+      gateway: {condition: service_started}
+    healthcheck:
+      <<: *probe
+      test: ["CMD", "/opt/audit-venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/ping', timeout=4)"]
+
+  frontend:
+    <<: *service
+    image: ${FAA_REPO:-developmentcsp/faa-apps}:frontend-${FAA_VERSION:-1.2.0}
+    environment:
+      WEB_HOST: 0.0.0.0
+      WEB_PORT: "8098"
+      WEB_ACCESS_CODE: ${WEB_ACCESS_CODE:?set WEB_ACCESS_CODE in .env}
+      WEB_ADMIN_KEY: ${WEB_ADMIN_KEY:-}
+      WEB_BACKEND: http://team:8097
+      WEB_AUDIT_BACKEND: http://audit:8100
+      ADVISOR_TOKEN: ${ADVISOR_TOKEN:?set ADVISOR_TOKEN in .env}
+    volumes: ["web-data:/app/web/data"]
+    networks: [apps]
+    depends_on: [team, audit]
+    healthcheck:
+      <<: *probe
+      test: ["CMD", "/opt/web-venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8098/api/status', timeout=4)"]
+
+networks:
+  apps: {}                 # the services and the way out to the model and the embeddings
+  data: {internal: true}   # the databases and the article collections: no way in or out but the backend services
+
+volumes:
+  database: {}
+  vectors: {}        # the delivered article collections, and the set built when the embedding model is changed
+  model: {}          # what an administrator saves from the page: the model, the embedding model, the record of a re-embedding run
+  web-data: {}       # sign-in key, feedback, one line per question (no text), the admin journal
+  audit-data: {}     # engagements: uploaded evidence, workpapers, reports
+  audit-logs: {}
+  legal-logs: {}

@@ -1,0 +1,4 @@
+# your own settings: keys and passwords, never to be committed
+.env
+.env.*
+!.env.example

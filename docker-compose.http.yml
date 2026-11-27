@@ -1,0 +1,5 @@
+# Plain HTTP: the page on port 8098 of this server (WEB_BIND and WEB_PUBLISHED_PORT in .env change where).
+# The administrator's page stays off this way: it answers only over HTTPS. Use docker-compose.https.yml for that.
+services:
+  frontend:
+    ports: ["${WEB_BIND:-0.0.0.0}:${WEB_PUBLISHED_PORT:-8098}:8098"]
